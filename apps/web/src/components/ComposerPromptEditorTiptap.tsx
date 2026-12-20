@@ -1493,6 +1493,8 @@ function attachVoiceLivePreview(
   const scroller = editor.view.dom;
   const view = scroller.ownerDocument.defaultView!;
   const reducedMotion = view.matchMedia("(prefers-reduced-motion: reduce)");
+  let cancelResize: (() => void) | undefined;
+  let resizeHeight = 0;
   let frame = 0;
   let target = Number.NaN;
   let lastTop = scroller.scrollTop;
@@ -1519,6 +1521,7 @@ function attachVoiceLivePreview(
     const previous = lastTop;
     const from = scroller.scrollTop;
     const height = scroller.clientHeight;
+    if (source === "resize" && height !== resizeHeight) cancelResize?.();
     const max = scroller.scrollHeight - height;
     // A reflow or clamp can scroll the editor without the user moving it.
     const clamped = previous > max && Math.abs(from - max) < 1;
@@ -1652,6 +1655,7 @@ function attachVoiceLivePreview(
       return;
     if (transaction.docChanged || transaction.selectionSet || transaction.scrolledIntoView) {
       stop();
+      cancelResize?.();
       lastTop = scroller.scrollTop;
       paused = false;
     }
@@ -1739,9 +1743,18 @@ function attachVoiceLivePreview(
 
   const unsubscribe = subscribeVoicePreview(ownerKey, () => {
     if (!previewEnabled || editor.isDestroyed || editor.view.composing) return;
+    const from = !reducedMotion.matches && container?.getBoundingClientRect().height;
+    const beforeHeight = from && scroller.clientHeight;
+    const wasLive = hasLiveCaret();
     if (!paused) scroller.style.overflowAnchor = "none";
     sync(true);
-    follow("words");
+    const live = hasLiveCaret();
+    follow("words", live);
+    if ((live || wasLive) && container && from && beforeHeight !== scroller.clientHeight) {
+      cancelResize?.();
+      resizeHeight = scroller.clientHeight;
+      cancelResize = animateVoiceFieldHeight(container, from);
+    }
   });
   const unobserve = previewEnabled ? observeResize(scroller, () => follow("resize")) : undefined;
   if (previewEnabled) scroller.addEventListener("scroll", onScroll);
@@ -1753,7 +1766,35 @@ function attachVoiceLivePreview(
     scroller.removeEventListener("scroll", onScroll);
     editor.off("transaction", handleTransaction);
     stop();
+    cancelResize?.();
     clear();
+  };
+}
+
+// Animate the wrapper so the editor keeps measuring at its natural, capped height.
+function animateVoiceFieldHeight(field: HTMLElement, from: number) {
+  const height = field.getBoundingClientRect().height;
+  if (!height || from === height) return;
+  // ChatView observes this box for the timeline inset. Reserve the larger height until the field fits.
+  const anchor = field.closest<HTMLElement>("[data-voice-resize-anchor]");
+  const fixed = anchor && {
+    height: `${anchor.getBoundingClientRect().height + Math.max(0, from - height)}px`,
+    alignContent: anchor.dataset.voiceResizeAnchor,
+  };
+  // Linear x control points give the same smoothstep as the scroll animation.
+  const timing = { duration: VOICE_MOTION_MS, easing: "cubic-bezier(0.3333, 0, 0.6667, 1)" };
+  const pin = fixed && anchor.animate([fixed, fixed], timing);
+  const resize = field.animate(
+    {
+      height: [`${from}px`, `${height}px`],
+      overflow: ["clip", "clip"],
+      overflowClipMargin: ["var(--spacing)", "var(--spacing)"],
+    },
+    timing,
+  );
+  return () => {
+    resize.cancel();
+    pin?.cancel();
   };
 }
 
