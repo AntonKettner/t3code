@@ -80,6 +80,7 @@ import {
   pastedPathQueryLength,
 } from "~/composer-logic";
 import { useStableCallback } from "~/hooks/useStableCallback";
+import { observeResize } from "~/lib/observeResize";
 import { preserveReadingPosition } from "~/lib/preserveReadingPosition";
 import {
   caretLineDirection,
@@ -1479,6 +1480,8 @@ function stripVoiceLivePreviewState(state: EditorState): EditorState {
   return draft ? state.apply(draft) : state;
 }
 
+const VOICE_MOTION_MS = 240;
+
 function attachVoiceLivePreview(
   editor: TiptapEditor,
   container: HTMLDivElement | null,
@@ -1487,6 +1490,73 @@ function attachVoiceLivePreview(
   applyingControlledUpdate: RefObject<boolean>,
 ): (() => void) | undefined {
   if (editor.isDestroyed || !ownerKey) return;
+  const scroller = editor.view.dom;
+  const view = scroller.ownerDocument.defaultView!;
+  const reducedMotion = view.matchMedia("(prefers-reduced-motion: reduce)");
+  let frame = 0;
+  let target = Number.NaN;
+  let lastTop = scroller.scrollTop;
+  let paused = false;
+  if (previewEnabled && scroller.clientHeight) {
+    const box = scroller.getBoundingClientRect();
+    const caret = editor.view.coordsAtPos(editor.state.selection.head);
+    paused = caret.bottom <= box.top || caret.top >= box.bottom;
+  }
+
+  const hasLiveCaret = () => {
+    const active = voiceLivePreviewPluginKey.getState(editor.state)?.at(-1);
+    const { selection } = editor.state;
+    return !!active?.words.length && selection.empty && selection.head === active.to;
+  };
+
+  const stop = () => {
+    view.cancelAnimationFrame(frame);
+    target = Number.NaN;
+    scroller.style.overflowAnchor = "";
+  };
+
+  const follow = (source: "scroll" | "resize" | "words", live = hasLiveCaret()) => {
+    const previous = lastTop;
+    const from = scroller.scrollTop;
+    const height = scroller.clientHeight;
+    const max = scroller.scrollHeight - height;
+    // A reflow or clamp can scroll the editor without the user moving it.
+    const clamped = previous > max && Math.abs(from - max) < 1;
+    if (source !== "words" || clamped) lastTop = from;
+    const scrolled = source === "scroll" && !clamped;
+    if (!height || (!scrolled && (paused || !live))) return stop();
+    const caret = editor.view.coordsAtPos(editor.state.selection.head);
+    const top = scroller.getBoundingClientRect().top;
+    const next = Math.max(0, Math.min(from + caret.bottom - top - height * 0.55, max));
+    if (scrolled) {
+      stop();
+      const gap = Math.abs(from - next);
+      const toward = from > previous ? next - previous >= 1 : previous - next >= 1;
+      const visible = caret.bottom > top && caret.top < top + height;
+      paused = gap >= 1 && (!toward || !visible || gap > height * 0.3);
+    }
+    if (paused || !live) return;
+    scroller.style.overflowAnchor = "none";
+    if (Math.abs(next - target) < 1) return;
+    view.cancelAnimationFrame(frame);
+    target = next;
+    // After a crossing, hold the reading position until the live line moves.
+    if (scrolled && (from - next) * (previous - next) < 0) return;
+    if (Math.abs(next - from) < 1) return;
+    const start = view.performance.now();
+    const step = (now: number) => {
+      const t = reducedMotion.matches
+        ? 1
+        : Math.min(1, Math.max(0, (now - start) / VOICE_MOTION_MS));
+      scroller.scrollTop = from + (next - from) * t * t * (3 - 2 * t);
+      lastTop = scroller.scrollTop;
+      frame = t < 1 ? view.requestAnimationFrame(step) : 0;
+    };
+    frame = view.requestAnimationFrame(step);
+  };
+  const onScroll = () => {
+    if (scroller.scrollTop !== lastTop) follow("scroll");
+  };
   const clear = () => {
     if (container) delete container.dataset.voiceLivePreview;
     if (editor.isDestroyed) return;
@@ -1510,10 +1580,6 @@ function attachVoiceLivePreview(
     const previous = voiceLivePreviewPluginKey.getState(state);
     const map = serializeEditorDoc(draft?.doc ?? state.doc);
     const text = preview.committed + preview.tentative;
-    const scroller = editor.view.dom;
-    const box = scroller.getBoundingClientRect();
-    const before = editor.view.coordsAtPos(state.selection.head);
-    const wasVisible = before.bottom > box.top && before.top < box.bottom;
     const tr = state.tr.setMeta("addToHistory", false).setMeta(SILENT_SELECTION_META, true);
     const positions = draft?.mapping.invert();
     const editorPos = (offset: number) => {
@@ -1574,20 +1640,6 @@ function attachVoiceLivePreview(
     });
     if (container) container.dataset.voiceLivePreview = "true";
     editor.view.dispatch(tr.setMeta(voiceLivePreviewPluginKey, mapped));
-    const active = mapped.at(-1);
-    if (
-      active &&
-      wasVisible &&
-      editor.state.selection.empty &&
-      editor.state.selection.head === active.to &&
-      scroller.scrollHeight > scroller.clientHeight
-    ) {
-      const bottom =
-        scroller.getBoundingClientRect().bottom -
-        parseFloat(getComputedStyle(scroller).paddingBottom);
-      const overflow = editor.view.coordsAtPos(active.to).bottom - bottom;
-      if (overflow > 0) scroller.scrollTop += Math.ceil(overflow);
-    }
   };
 
   const handleTransaction = (event: EditorEvents["transaction"]) => {
@@ -1598,6 +1650,11 @@ function attachVoiceLivePreview(
       transaction.getMeta(voiceLivePreviewPluginKey) !== undefined
     )
       return;
+    if (transaction.docChanged || transaction.selectionSet || transaction.scrolledIntoView) {
+      stop();
+      lastTop = scroller.scrollTop;
+      paused = false;
+    }
     const { doc, selection } = editor.state;
     const ranges = voiceLivePreviewPluginKey.getState(editor.state);
     // Before words appear, caret moves redirect speech but edits map the original anchor.
@@ -1680,12 +1737,22 @@ function attachVoiceLivePreview(
     sync(false);
   };
 
-  const unsubscribe = subscribeVoicePreview(ownerKey, () => sync(true));
+  const unsubscribe = subscribeVoicePreview(ownerKey, () => {
+    if (!previewEnabled || editor.isDestroyed || editor.view.composing) return;
+    if (!paused) scroller.style.overflowAnchor = "none";
+    sync(true);
+    follow("words");
+  });
+  const unobserve = previewEnabled ? observeResize(scroller, () => follow("resize")) : undefined;
+  if (previewEnabled) scroller.addEventListener("scroll", onScroll);
   editor.on("transaction", handleTransaction);
   sync(false);
   return () => {
     unsubscribe();
+    unobserve?.();
+    scroller.removeEventListener("scroll", onScroll);
     editor.off("transaction", handleTransaction);
+    stop();
     clear();
   };
 }
@@ -2857,7 +2924,8 @@ function ComposerPromptEditorTiptapInner(
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the mounted editor's visible text anchored while its DOM width changes
   useLayoutEffect(() => {
-    if (editor) return preserveReadingPosition(editor.view.dom);
+    if (editor)
+      return preserveReadingPosition(editor.view.dom, () => !editor.view.dom.style.overflowAnchor);
   }, [editor]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes the mounted editor to streaming dictation and removes provisional text on teardown
