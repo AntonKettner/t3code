@@ -1527,7 +1527,21 @@ function attachVoiceLivePreview(
     if (source !== "words" || clamped) lastTop = from;
     const scrolled = source === "scroll" && !clamped;
     if (live && height && max === 0) paused = false;
-    if (!height || (!scrolled && (paused || !live))) return stop();
+    if (!height || (!scrolled && paused)) return stop();
+    if (!scrolled && !live) {
+      // Revisions can wrap above a typing caret before the next live word arrives.
+      if (
+        source === "words" &&
+        active &&
+        selection.empty &&
+        from === previous &&
+        editor.view.hasFocus()
+      ) {
+        revealCaretInEditor(editor);
+        lastTop = scroller.scrollTop;
+      }
+      return stop();
+    }
     const caret = editor.view.coordsAtPos(editor.state.selection.head);
     const top = scroller.getBoundingClientRect().top;
     const next = Math.max(0, Math.min(from + caret.bottom - top - height * 0.55, max));
@@ -1577,7 +1591,6 @@ function attachVoiceLivePreview(
   const renderPreview = (
     animate: boolean,
     { preview, locale, anchors }: ReturnType<typeof readVoicePreview>,
-    revealCaret = false,
   ) => {
     if (!preview || !(preview.committed + preview.tentative).trim() || !anchors.length) {
       clear();
@@ -1647,8 +1660,6 @@ function attachVoiceLivePreview(
       return { ...range, from, to: from + range.to - range.from };
     });
     if (container) container.dataset.voiceLivePreview = "true";
-    // Deferred words can push a just-committed IME caret outside the editor.
-    if (revealCaret && tr.selection.head !== mapped.at(-1)?.to) tr.scrollIntoView();
     editor.view.dispatch(tr.setMeta(voiceLivePreviewPluginKey, mapped));
   };
 
@@ -1721,10 +1732,10 @@ function attachVoiceLivePreview(
       });
     }
     setAnchors(next);
-    sync(transaction.getMeta("composition") != null, transaction.scrolledIntoView);
+    sync(transaction.getMeta("composition") != null);
   };
 
-  const sync = (animate: boolean, revealCaret = false) => {
+  const sync = (animate: boolean) => {
     if (editor.isDestroyed || editor.view.composing) return;
     const voice = readVoicePreview(ownerKey);
     if (!animate) return renderPreview(false, voice);
@@ -1740,7 +1751,7 @@ function attachVoiceLivePreview(
       container?.getBoundingClientRect().height;
     const beforeHeight = from && scroller.clientHeight;
     if (!paused) scroller.toggleAttribute("data-voice-following", true);
-    renderPreview(true, voice, revealCaret && editor.view.hasFocus());
+    renderPreview(true, voice);
     follow("words");
     if (container && from && beforeHeight !== scroller.clientHeight) {
       cancelResize?.();
