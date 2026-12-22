@@ -2436,8 +2436,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     },
   });
   const { blocksSubmission: voiceInputActive, submitAfterDictation } = speechInput;
-  const voiceLivePreviewOwnerKey =
-    liveVoicePreviewEnabled &&
+  const dictationOwnerKey =
     !speechInput.rawAudio &&
     (speechInput.state.phase === "recording" ||
       speechInput.state.phase === "transcribing" ||
@@ -2452,7 +2451,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     !isComposerFocused &&
     !hasMultilinePrompt &&
     pendingUserInputs.length === 0 &&
-    voiceLivePreviewOwnerKey === null;
+    (!liveVoicePreviewEnabled || dictationOwnerKey === null);
   const showCollapsedMobilePromptRow = isComposerCollapsedMobile;
   const showMobilePendingAnswerActions =
     isMobileViewport && !isComposerCollapsedMobile && activePendingProgress !== null;
@@ -5328,7 +5327,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     onCitationSubmitAndSend={submitCitationAndSendStable}
                     onCitationDraftSave={saveCitationDraftToPromptStable}
                     citationVoiceDraft={citationVoiceDraft}
-                    voiceLivePreviewOwnerKey={voiceLivePreviewOwnerKey}
+                    dictationOwnerKey={dictationOwnerKey}
+                    liveVoicePreviewEnabled={liveVoicePreviewEnabled}
                     onPaste={onComposerPasteStable}
                     placeholder={
                       isComposerApprovalState

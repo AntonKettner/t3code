@@ -14,6 +14,7 @@ import {
   InputRule,
   Node,
   wrappingInputRule,
+  type EditorEvents,
   type JSONContent,
   type TiptapEditorHTMLElement,
 } from "@tiptap/core";
@@ -274,8 +275,8 @@ export interface ComposerPromptEditorProps {
   onCitationDraftSave?: (replacedValue: string, savedValue: string, draftKey: string) => void;
   /** Stored draft accessors so citation-comment dictation survives switching threads. */
   citationVoiceDraft?: ComposerCitationVoiceDraft | undefined;
-  /** Active dictation owner whose streaming words preview inline in this editor. */
-  voiceLivePreviewOwnerKey?: string | null | undefined;
+  dictationOwnerKey?: string | null | undefined;
+  liveVoicePreviewEnabled?: boolean;
   onPaste: (
     event: React.ClipboardEvent<HTMLElement>,
     readClipboard: (plainTextOnly: boolean) => PastedComposerClipboard,
@@ -1482,6 +1483,7 @@ function attachVoiceLivePreview(
   editor: TiptapEditor,
   container: HTMLDivElement | null,
   ownerKey: string | null,
+  previewEnabled: boolean,
   applyingControlledUpdate: RefObject<boolean>,
 ): (() => void) | undefined {
   if (editor.isDestroyed || !ownerKey) return;
@@ -1492,13 +1494,17 @@ function attachVoiceLivePreview(
     if (draft) editor.view.dispatch(draft);
   };
 
+  let initial = readVoicePreview(ownerKey).anchors;
+  let pending = initial;
   const sync = (animate: boolean) => {
-    if (editor.isDestroyed || editor.view.composing) return;
+    if (!previewEnabled || editor.isDestroyed || editor.view.composing) return;
     const { preview, locale, anchors } = readVoicePreview(ownerKey);
     if (!preview || !(preview.committed + preview.tentative).trim() || !anchors.length) {
       clear();
       return;
     }
+    initial = anchors;
+    pending = anchors;
     const state = editor.state;
     const draft = voiceDraft(state);
     const previous = voiceLivePreviewPluginKey.getState(state);
@@ -1584,7 +1590,8 @@ function attachVoiceLivePreview(
     }
   };
 
-  const handleTransaction = ({ transaction }: { transaction: Transaction }) => {
+  const handleTransaction = (event: EditorEvents["transaction"]) => {
+    const { transaction, appendedTransactions } = event;
     if (
       applyingControlledUpdate.current ||
       transaction.getMeta(SILENT_SELECTION_META) ||
@@ -1593,6 +1600,34 @@ function attachVoiceLivePreview(
       return;
     const { doc, selection } = editor.state;
     const ranges = voiceLivePreviewPluginKey.getState(editor.state);
+    // Before words appear, caret moves redirect speech but edits map the original anchor.
+    if (!ranges && transaction.before !== doc) {
+      const before = serializeEditorDoc(transaction.before);
+      const map = serializeEditorDoc(doc);
+      const text = map.value;
+      if (before.value !== text) {
+        pending = pending.map((anchor, i) => {
+          const original = initial[i];
+          if (original?.text === text) {
+            const { start, end } = original.selection;
+            if (start !== end || isHistoryTransaction(transaction)) return original;
+          }
+          const { end } = resolveTranscriptRange(anchor, before.value);
+          const flat = markdownToFlat(before, end);
+          // Hidden Markdown delimiters share an editor position with their contents.
+          if (flatToMarkdown(before, flat) !== end) {
+            return { ...anchor, text, selection: resolveTranscriptRange(anchor, text) };
+          }
+          let pos = flatToPm(before, flat);
+          for (const tr of [transaction, ...appendedTransactions]) pos = tr.mapping.map(pos);
+          const offset = flatToMarkdown(map, pmToFlat(map, pos));
+          return { ...anchor, text, selection: { start: offset, end: offset } };
+        });
+        readVoicePreview(ownerKey).setAnchors?.(pending);
+        return;
+      }
+    }
+    if (!previewEnabled) return;
     const last = ranges?.at(-1);
     const newLine =
       transaction.docChanged &&
@@ -1693,7 +1728,8 @@ function ComposerPromptEditorTiptapInner(
     onCitationSubmitAndSend,
     onCitationDraftSave,
     citationVoiceDraft,
-    voiceLivePreviewOwnerKey = null,
+    dictationOwnerKey = null,
+    liveVoicePreviewEnabled = false,
     onPaste,
     editorRef,
     restoreFocusRef,
@@ -2830,10 +2866,11 @@ function ComposerPromptEditorTiptapInner(
       return attachVoiceLivePreview(
         editor,
         containerRef.current,
-        voiceLivePreviewOwnerKey,
+        dictationOwnerKey,
+        liveVoicePreviewEnabled,
         isApplyingControlledUpdateRef,
       );
-  }, [editor, voiceLivePreviewOwnerKey]);
+  }, [editor, dictationOwnerKey, liveVoicePreviewEnabled]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores ProseMirror focus and caret scroll when the keyed editor remounts, capturing focus on teardown
   useLayoutEffect(() => {
